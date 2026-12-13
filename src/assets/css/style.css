@@ -680,6 +680,271 @@ body.ccarp-page main {
   font-size: 1.05em;
 }
 
+/* CCARP show poster — a full-bleed sheet on warmer paper, no site chrome.
+   The layout is sized to print as an A4 portrait poster. */
+body.ccarp-show-page {
+  --paper: #f8f7f2;
+  --ink: #272820;
+  padding: 0;
+  font-size: 1rem;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Hide the site nav only — the poster has a header of its own. */
+body.ccarp-show-page > header {
+  display: none;
+}
+
+body.ccarp-show-page main {
+  max-width: none;
+  padding: 0;
+}
+
+.ccarp-poster {
+  min-height: 100svh;
+  padding: clamp(24px, 4.2vw, 64px);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: clamp(120px, 20vh, 250px);
+  background: var(--paper);
+  overflow: hidden;
+}
+
+/* Shrink-wrap a line to its own text, so the right-hand column hangs off
+   the text edge instead of the box. */
+.poster-fit {
+  width: max-content;
+  max-width: 100%;
+}
+
+/* Poster links belong to the poster's typography, not to the site's
+   italic link face. */
+.ccarp-poster a {
+  font-family: inherit;
+  font-style: inherit;
+  font-size: inherit;
+}
+
+.ccarp-poster a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.poster-top {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.poster-date {
+  font-family: "Terminal Grotesque", monospace;
+  font-size: clamp(17px, 1.8vw, 25px);
+  line-height: 1.08;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ccarp-poster h1 {
+  margin: clamp(20px, 5vh, 56px) 0 0;
+  padding-bottom: 0.12em;
+  width: max-content;
+  max-width: 100%;
+  font-size: clamp(76px, 11.6vw, 170px);
+  line-height: 0.79;
+  letter-spacing: -0.052em;
+}
+
+.ccarp-poster h1 span {
+  display: block;
+  padding-right: 0.045em;
+}
+
+.ccarp-poster h1 span:nth-child(2) {
+  margin-left: 0.22em;
+}
+
+.ccarp-poster h1 span:nth-child(3) {
+  margin-left: 0.73em;
+}
+
+.ccarp-poster h1 em {
+  font-family: "ANRT Baskerville", serif;
+  font-style: italic;
+  font-size: 0.68em;
+  line-height: 1;
+  letter-spacing: -0.055em;
+  margin-right: 0.13em;
+  vertical-align: 0.07em;
+}
+
+.poster-bottom {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: end;
+  gap: 24px;
+}
+
+.poster-location {
+  justify-self: start;
+  align-self: end;
+}
+
+.poster-venue {
+  margin: 0 0 10px;
+  font-size: clamp(31px, 4.4vw, 64px);
+  line-height: 0.9;
+  letter-spacing: -0.04em;
+}
+
+.poster-address {
+  margin: 0;
+  font-family: "Terminal Grotesque", monospace;
+  font-size: clamp(16px, 1.65vw, 23px);
+  line-height: 1.2;
+}
+
+.poster-info {
+  justify-self: end;
+  text-align: left;
+  max-width: 100%;
+}
+
+.poster-description {
+  margin: 0 0 12px;
+  font-family: "ANRT Baskerville", serif;
+  font-style: italic;
+  font-size: clamp(18px, 2vw, 27px);
+  line-height: 1.05;
+}
+
+.poster-artists {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: clamp(29px, 4.1vw, 57px);
+  line-height: 0.98;
+  letter-spacing: -0.035em;
+}
+
+.poster-artists li {
+  padding-right: 0.05em;
+}
+
+.poster-credit {
+  margin: 21px 0 0;
+  font-size: clamp(14px, 1.35vw, 18px);
+  line-height: 1.2;
+}
+
+.poster-credit em {
+  font-family: "ANRT Baskerville", serif;
+}
+
+@media (min-width: 1000px) {
+  .ccarp-poster {
+    gap: clamp(60px, 9vh, 110px);
+  }
+}
+
+@media (max-width: 650px) {
+  .ccarp-poster {
+    padding: 25px 23px;
+    gap: clamp(135px, 22vh, 215px);
+  }
+
+  .poster-date {
+    font-size: 17px;
+  }
+
+  .ccarp-poster h1 {
+    margin-top: 44px;
+    font-size: clamp(55px, 13.9vw, 90px);
+  }
+
+  .ccarp-poster h1 span:nth-child(2) {
+    margin-left: 0.1em;
+  }
+
+  .ccarp-poster h1 span:nth-child(3) {
+    margin-left: 0.75em;
+  }
+
+  /* One column: the artists read first, the venue sits underneath. */
+  .poster-bottom {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+  }
+
+  .poster-info {
+    justify-self: start;
+    grid-row: 1;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .poster-location {
+    grid-row: 2;
+  }
+
+  .poster-description {
+    width: 100%;
+    font-size: 20px;
+    overflow-wrap: normal;
+  }
+
+  .poster-artists {
+    font-size: 37px;
+  }
+
+  .poster-venue {
+    font-size: 37px;
+  }
+
+  .poster-address {
+    font-size: 18px;
+  }
+
+  .poster-credit {
+    margin-top: 17px;
+    font-size: 15px;
+  }
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+
+  .ccarp-poster {
+    width: 210mm;
+    min-height: 297mm;
+    padding: 12mm;
+    gap: 40mm;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .ccarp-poster h1 {
+    font-size: 100pt;
+  }
+
+  .poster-bottom {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .poster-info {
+    justify-self: end;
+    grid-row: auto;
+  }
+
+  .poster-location {
+    grid-row: auto;
+  }
+}
+
 /* CV page: four vertical stacks side by side (not newspaper-style flow). */
 body.cv-page {
   padding-left: clamp(1.25rem, 8vw, 6rem);
