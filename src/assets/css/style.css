@@ -1088,12 +1088,14 @@ body.calendar-page .cal-intro p {
   line-height: 1.5;
 }
 
-body.calendar-page strong {
-  font-weight: normal;
-  font-family: inherit;
-  font-style: inherit;
-  font-synthesis: none;
-  font-size: 1.22em;
+body.calendar-page strong,
+body.calendar-page b,
+body.calendar-page .cal-em {
+  font-weight: 400 !important;
+  font-family: "RegTimes", "Times New Roman", serif !important;
+  font-style: normal !important;
+  font-synthesis: none !important;
+  font-size: 1.28em;
 }
 
 body.calendar-page .cal-quiet {
