@@ -1088,6 +1088,14 @@ body.calendar-page .cal-intro p {
   line-height: 1.5;
 }
 
+body.calendar-page strong {
+  font-weight: normal;
+  font-family: inherit;
+  font-style: inherit;
+  font-synthesis: none;
+  font-size: 1.22em;
+}
+
 body.calendar-page .cal-quiet {
   opacity: 0.55;
   font-size: 0.95em;
@@ -1258,7 +1266,8 @@ body.calendar-page.is-cal-modal-open {
   margin-bottom: 0.35rem;
 }
 
-#cal-font {
+#cal-font,
+#cal-text-size {
   display: block;
   width: 100%;
   max-width: 22rem;
@@ -1325,10 +1334,12 @@ body.calendar-page.is-cal-modal-open {
 
 .cal-preview-msg {
   margin: 0;
-  font-size: 1.35rem;
+  font-size: 26px;
   line-height: 1.3;
   overflow: hidden;
   flex: 1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .cal-preview-msg.font-regtimes {
@@ -1344,6 +1355,17 @@ body.calendar-page.is-cal-modal-open {
 
 #cal-preview-toggle {
   margin-top: 0.65rem;
+}
+
+.cal-editor-error {
+  margin: 0.5rem 0 0;
+  color: var(--ink);
+  opacity: 0.85;
+  font-size: 0.95em;
+}
+
+.cal-editor-error[hidden] {
+  display: none;
 }
 
 #cal-editor-locked {
@@ -1500,6 +1522,23 @@ body.calendar-page.is-cal-modal-open {
   line-height: 1.3;
   overflow: hidden;
   flex: 1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cal-day-body.size-small,
+.cal-preview-msg.size-small {
+  font-size: 18px;
+}
+
+.cal-day-body.size-medium,
+.cal-preview-msg.size-medium {
+  font-size: 26px;
+}
+
+.cal-day-body.size-large,
+.cal-preview-msg.size-large {
+  font-size: 36px;
 }
 
 .cal-day-body.is-image,
@@ -1508,6 +1547,131 @@ body.calendar-page.is-cal-modal-open {
   font-family: "ANRT Baskerville", serif;
   font-style: italic;
   opacity: 0.75;
+}
+
+.cal-day-image,
+.cal-locked-image,
+.cal-month-thumb,
+#cal-image-preview-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+}
+
+.cal-day-image {
+  flex: 1;
+  min-height: 0;
+  margin-top: 0.15rem;
+}
+
+.cal-month-thumb {
+  max-width: 16rem;
+  margin: 0 0 1rem;
+}
+
+.cal-month-secret {
+  margin: 0 0 1rem;
+}
+
+.cal-image-preview {
+  margin-top: 0.75rem;
+  max-width: 14rem;
+}
+
+.cal-image-preview .cal-text-btn {
+  margin-top: 0.45rem;
+}
+
+.cal-locked-image {
+  margin-top: 0.35rem;
+}
+
+.cal-crop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.cal-crop[hidden] {
+  display: none;
+}
+
+.cal-crop-scrim {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, var(--ink) 45%, transparent);
+  cursor: pointer;
+}
+
+.cal-crop-panel {
+  position: relative;
+  z-index: 1;
+  width: min(40rem, 100%);
+  max-height: min(92vh, 52rem);
+  overflow: auto;
+  background: var(--paper);
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+  box-shadow: 0 12px 40px color-mix(in srgb, var(--ink) 18%, transparent);
+  padding: 1.15rem 1.25rem 1.35rem;
+}
+
+body.calendar-page.is-cal-crop-open {
+  overflow: hidden;
+}
+
+.cal-crop-stage {
+  position: relative;
+  margin: 0.85rem 0 1rem;
+  min-height: 18rem;
+  height: min(58vh, 28rem);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--ink) 6%, var(--paper));
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  overflow: hidden;
+  touch-action: none;
+}
+
+.cal-crop-canvas {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.cal-crop-canvas img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.cal-crop-frame {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--ink);
+  box-shadow: 0 0 0 9999px color-mix(in srgb, var(--ink) 45%, transparent);
+  cursor: move;
+  touch-action: none;
+}
+
+.cal-crop-handle {
+  position: absolute;
+  right: -0.45rem;
+  bottom: -0.45rem;
+  width: 0.9rem;
+  height: 0.9rem;
+  background: var(--paper);
+  border: 2px solid var(--ink);
+  cursor: nwse-resize;
+  touch-action: none;
 }
 
 .cal-day-body.font-regtimes {
@@ -1578,7 +1742,22 @@ body.calendar-page.is-cal-modal-open {
     font-size: 18px;
   }
 
-  .cal-day-body {
+  .cal-day-body:not(.size-small):not(.size-medium):not(.size-large) {
     font-size: 20px;
+  }
+
+  .cal-day-body.size-small,
+  .cal-preview-msg.size-small {
+    font-size: 16px;
+  }
+
+  .cal-day-body.size-medium,
+  .cal-preview-msg.size-medium {
+    font-size: 20px;
+  }
+
+  .cal-day-body.size-large,
+  .cal-preview-msg.size-large {
+    font-size: 28px;
   }
 }

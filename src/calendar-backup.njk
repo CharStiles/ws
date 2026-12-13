@@ -1,0 +1,69 @@
+---
+permalink: /calendar/backup/
+eleventyExcludeFromCollections: true
+layout: false
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Calendar backup</title>
+  <link rel="stylesheet" href="/assets/css/style.css?v=cal14">
+</head>
+<body class="calendar-page">
+  <main class="cal" style="max-width: 36rem; padding-top: 2rem;">
+    <h1>Calendar backup</h1>
+    <p id="cal-backup-status" class="cal-quiet">Downloading live backup…</p>
+    <p><a href="/calendar/">Back to calendar</a></p>
+  </main>
+  <script src="/assets/js/calendar-config.js"></script>
+  <script>
+    (async () => {
+      const status = document.getElementById("cal-backup-status");
+      const cfg = window.MEL_CALENDAR || {};
+      const year = cfg.YEAR || 2027;
+      const base = (cfg.STORE_BASE || "").replace(/\/$/, "");
+      const path = (cfg.STORE_PATH || "melanie-calendar").replace(/^\/|\/$/g, "");
+      const fallback = "/assets/data/melanie-calendar.backup.json";
+
+      function download(data, name) {
+        const blob = new Blob([JSON.stringify(data, null, 2)], {
+          type: "application/json",
+        });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      }
+
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const filename = `melanie-calendar-${year}-backup-${stamp}.json`;
+
+      try {
+        let data = null;
+        if (base) {
+          const res = await fetch(`${base}/${path}.json`, { cache: "no-store" });
+          if (!res.ok) throw new Error(`Cloud request failed (${res.status})`);
+          data = await res.json();
+        }
+        if (!data || typeof data !== "object") {
+          const res = await fetch(fallback, { cache: "no-store" });
+          if (!res.ok) throw new Error("No cloud data and no local backup file.");
+          data = await res.json();
+          status.textContent = "Downloaded the committed backup file (cloud was empty).";
+        } else {
+          const days = Object.keys(data.days || {}).length;
+          const months = Object.keys(data.months || {}).length;
+          status.textContent = `Downloaded live backup (${days} days, ${months} month pages). Keep a copy in git.`;
+        }
+        download(data, filename);
+      } catch (err) {
+        status.textContent = err.message || "Backup failed.";
+      }
+    })();
+  </script>
+</body>
+</html>

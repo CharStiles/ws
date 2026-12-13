@@ -14,7 +14,7 @@ layout: false
   <link rel="icon" href="/assets/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="preload" href="/assets/fonts/RegTimes.otf" as="font" type="font/otf" crossorigin>
   <link rel="preload" href="/assets/fonts/RegItalicAnrtBask.otf" as="font" type="font/otf" crossorigin>
-  <link rel="stylesheet" href="/assets/css/style.css?v=cal14">
+  <link rel="stylesheet" href="/assets/css/style.css?v=cal20">
 </head>
 <body class="calendar-page">
   <main class="cal">
@@ -23,27 +23,30 @@ layout: false
       <h1>A surprise calendar for Melanie</h1>
       <p>
         Her birthday is December&nbsp;31. We’re making her a physically printed
-        <span id="cal-year-label">2027</span> calendar, a secret surprise she can use all year.
-        Fill as many days as you can.
+        <span id="cal-year-label">2027</span> calendar, a secret surprise that will be surprising her all year.
+        Fill as many days as you can!
       </p>
       <p>
-        <strong>Each day</strong> can be a short anniversary note
+        <strong>Each day</strong> can be ANYTHING you can think of! Some suggestions: a short anniversary note
         (“this time last year we were on a boat in Newtown Creek and you told me a beautiful story”)
         or a plan for that day
-        (“today Char will treat you to tacos and a secret she never told anyone before”).
+        (“today Char will treat you to tacos and a secret she never told anyone before”)
+        OR anything else! The date/calendar format is the only creative restraint. You could even reserve a whole week!
         Click a date to reserve it, then either write a message (there’s a character limit so it fits the print)
-        or promise a square image. Choose a font, preview, and mark ready when you’re done.
+        or if the limitation of just text is too much design your own square and upload a square image. Choose a font, preview, and mark ready when you’re done. Be liberal with the amount of days you take!! if 20 melanie friends participate thats 18 days to fill out!
+        Just make sure if you make plans for that day to mark it in your own calendar so you dont forget.
       </p>
       <p>
         <strong>Each month</strong> also has a full month page: the big image at the start of that month
-        in a printed calendar. Use “Reserve month page (image)” next to the month name to claim it
-        and make an image for the whole month.
+        in a printed calendar. Use “Reserve month page” next to the month name to claim it
+        and upload an image for the whole month! Dont be shy! Feel free to upload a pic of your fav memory with melanie!
       </p>
       <p>
         Your name is only so the group can see who claimed what; it won’t appear on the printed calendar.
         Please get finished messages and images in by
         <strong id="cal-due">December 21, 2026</strong>.
-        Ask Char any questions, or if you need help with anything, and please take creative freedom!
+        Ask Char any questions, or if you want write access to this planning website, or if you need help with anything, and please take creative freedom!
+        
       </p>
     </header>
 
@@ -52,7 +55,6 @@ layout: false
       <p id="cal-status" class="cal-status" role="status"></p>
       <p class="cal-toolbar">
         <button type="button" id="cal-refresh" class="cal-text-btn">Refresh</button>
-        <button type="button" id="cal-backup" class="cal-text-btn">Download backup</button>
       </p>
     </section>
 
@@ -88,14 +90,23 @@ layout: false
       </div>
       <div id="cal-editor-body">
         <p id="cal-editor-hint" class="cal-quiet"></p>
+        <p id="cal-editor-error" class="cal-editor-error" hidden role="alert"></p>
         <div id="cal-kind-wrap" class="cal-field">
           <label class="cal-radio"><input type="radio" name="cal-kind" value="message" checked> Message</label>
-          <label class="cal-radio"><input type="radio" name="cal-kind" value="image"> Square image (promise)</label>
+          <label class="cal-radio"><input type="radio" name="cal-kind" value="image"> Square image</label>
         </div>
         <div id="cal-message-wrap" class="cal-field">
           <label for="cal-message">Message <span class="cal-quiet">(<span id="cal-limit">100</span> char max)</span></label>
           <textarea id="cal-message" rows="3" maxlength="100"></textarea>
           <p id="cal-count" class="cal-quiet">0 / 100</p>
+          <div class="cal-field cal-font-pick">
+            <label for="cal-text-size">Text size</label>
+            <select id="cal-text-size">
+              <option value="small">Small (more characters)</option>
+              <option value="medium" selected>Medium</option>
+              <option value="large">Large (fewer characters)</option>
+            </select>
+          </div>
           <div class="cal-field cal-font-pick">
             <label for="cal-font">Print font</label>
             <select id="cal-font"></select>
@@ -103,7 +114,6 @@ layout: false
               Upload your own font
               <input type="file" id="cal-font-upload" accept=".otf,.ttf,.woff,.woff2,font/otf,font/ttf,font/woff,font/woff2" hidden>
             </label>
-            <p class="cal-quiet">Uploaded fonts are saved for everyone to use. Prefer .otf / .woff2 under ~1&nbsp;MB.</p>
           </div>
           <button type="button" id="cal-preview-toggle" class="cal-text-btn">Preview</button>
           <div id="cal-preview" class="cal-preview" hidden>
@@ -112,6 +122,15 @@ layout: false
               <span class="cal-preview-date" id="cal-preview-date"></span>
               <p class="cal-preview-msg" id="cal-preview-msg"></p>
             </div>
+          </div>
+        </div>
+        <div id="cal-image-wrap" class="cal-field" hidden>
+          <label class="cal-text-btn cal-file-label" for="cal-image-upload">Upload image</label>
+          <input type="file" id="cal-image-upload" accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif" hidden>
+          <p class="cal-quiet">You’ll crop it to a square next.</p>
+          <div id="cal-image-preview" class="cal-image-preview" hidden>
+            <img id="cal-image-preview-img" alt="Uploaded image preview">
+            <button type="button" id="cal-image-recrop" class="cal-text-btn">Edit crop</button>
           </div>
         </div>
         <label class="cal-check">
@@ -125,6 +144,28 @@ layout: false
         </div>
       </div>
     </aside>
+  </div>
+
+  <div id="cal-crop" class="cal-crop" hidden>
+    <div class="cal-crop-scrim" id="cal-crop-scrim" tabindex="-1"></div>
+    <div class="cal-crop-panel" role="dialog" aria-modal="true" aria-labelledby="cal-crop-title">
+      <div class="cal-editor-top">
+        <h2 id="cal-crop-title">Crop image</h2>
+        <button type="button" id="cal-crop-cancel" class="cal-text-btn">Cancel</button>
+      </div>
+      <p class="cal-quiet">Drag the square to move it. Drag the corner to resize. Scroll to zoom.</p>
+      <div class="cal-crop-stage" id="cal-crop-stage">
+        <div class="cal-crop-canvas" id="cal-crop-canvas">
+          <img id="cal-crop-img" alt="">
+          <div id="cal-crop-frame" class="cal-crop-frame">
+            <span class="cal-crop-handle" data-handle="se" aria-hidden="true"></span>
+          </div>
+        </div>
+      </div>
+      <div class="cal-actions">
+        <button type="button" id="cal-crop-apply">Use this crop</button>
+      </div>
+    </div>
   </div>
 
   <script src="/assets/js/calendar-config.js"></script>

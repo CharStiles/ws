@@ -2,7 +2,12 @@
   const cfg = window.MEL_CALENDAR || {};
   const YEAR = cfg.YEAR || 2027;
   const DUE = cfg.DUE || "2026-12-21";
-  const LIMIT = cfg.MESSAGE_LIMIT || 100;
+  const BASE_LIMIT = cfg.MESSAGE_LIMIT || 100;
+  const TEXT_SIZES = {
+    small: { id: "small", label: "Small", limit: Math.round(BASE_LIMIT * 1.6), px: 18 },
+    medium: { id: "medium", label: "Medium", limit: BASE_LIMIT, px: 26 },
+    large: { id: "large", label: "Large", limit: Math.round(BASE_LIMIT * 0.55), px: 36 },
+  };
   const ADMIN_PIN = cfg.ADMIN_PIN || "char";
   const STORE_BASE = (cfg.STORE_BASE || "").replace(/\/$/, "");
   const STORE_PATH = (cfg.STORE_PATH || "melanie-calendar").replace(/^\/|\/$/g, "");
@@ -14,6 +19,8 @@
   const IDB_NAME = "mel-calendar-idb";
   const IDB_STORE = "snapshots";
   const FONT_MAX_BYTES = 1.2 * 1024 * 1024;
+  const IMAGE_MAX_EDGE = 900;
+  const IMAGE_JPEG_QUALITY = 0.78;
   const BUILTIN_FONTS = [
     {
       id: "regtimes",
@@ -63,10 +70,19 @@
   let profile = loadProfile();
   let admin = false;
   let selected = null;
-  let saveTimer = null;
   const noteTimers = {};
   let syncing = false;
   let lastCloudAt = null;
+  let savesInFlight = 0;
+  let saveChain = Promise.resolve();
+  // Pending cloud writes win over stale refresh responses.
+  const pendingDays = new Map(); // key -> entry | null (null = deleted)
+  const pendingMonths = new Map();
+  let draftImageDataUrl = "";
+  let draftImageSourceUrl = "";
+  let draftAutosaveTimer = null;
+  const DRAFT_AUTOSAVE_MS = 3000;
+  let cropState = null;
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -114,30 +130,45 @@
     return next;
   }
 
+  function slimDayOrMonth(entry) {
+    if (!entry || typeof entry !== "object") return entry;
+    if (!entry.imageDataUrl) return entry;
+    const { imageDataUrl, ...rest } = entry;
+    return { ...rest, _imageOmitted: true };
+  }
+
+  function slimForLocal(data) {
+    return {
+      ...data,
+      days: Object.fromEntries(
+        Object.entries(data.days || {}).map(([k, v]) => [k, slimDayOrMonth(v)])
+      ),
+      months: Object.fromEntries(
+        Object.entries(data.months || {}).map(([k, v]) => [k, slimDayOrMonth(v)])
+      ),
+      fonts: Object.fromEntries(
+        Object.entries(data.fonts || {}).map(([id, font]) => [
+          id,
+          {
+            id: font.id,
+            name: font.name,
+            family: font.family,
+            format: font.format,
+            uploadedBy: font.uploadedBy,
+            updatedAt: font.updatedAt,
+            _payloadOmitted: true,
+          },
+        ])
+      ),
+    };
+  }
+
   function mirrorLocal(data) {
     try {
-      localStorage.setItem(LOCAL_KEY, JSON.stringify(data));
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(slimForLocal(data)));
     } catch (_) {
-      // Custom fonts can blow the localStorage quota; keep a slim mirror.
       try {
-        const slim = {
-          ...data,
-          fonts: Object.fromEntries(
-            Object.entries(data.fonts || {}).map(([id, font]) => [
-              id,
-              {
-                id: font.id,
-                name: font.name,
-                family: font.family,
-                format: font.format,
-                uploadedBy: font.uploadedBy,
-                updatedAt: font.updatedAt,
-                _payloadOmitted: true,
-              },
-            ])
-          ),
-        };
-        localStorage.setItem(LOCAL_KEY, JSON.stringify(slim));
+        localStorage.setItem(LOCAL_KEY, JSON.stringify(slimForLocal(data)));
       } catch (_) {}
     }
     snapshotIdb(data).catch(() => {});
@@ -264,6 +295,66 @@
     }
   }
 
+  function stampMs(iso) {
+    const t = Date.parse(iso || "");
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  function applyPendingOverrides(next) {
+    pendingDays.forEach((entry, key) => {
+      if (entry == null) delete next.days[key];
+      else next.days[key] = entry;
+    });
+    pendingMonths.forEach((entry, key) => {
+      if (entry == null) delete next.months[key];
+      else next.months[key] = entry;
+    });
+    return next;
+  }
+
+  function mergeRemoteStore(remote) {
+    const local = store;
+    const next = normalize(remote);
+
+    const preferEntry = (localEntry, remoteEntry) => {
+      if (!localEntry) return remoteEntry;
+      if (!remoteEntry) return localEntry;
+      const lt = stampMs(localEntry.updatedAt);
+      const rt = stampMs(remoteEntry.updatedAt);
+      if (lt > rt) return localEntry;
+      if (rt > lt) return remoteEntry;
+      // Same stamp: keep whichever still has image bytes (localStorage often strips them).
+      if (remoteEntry.imageDataUrl && !localEntry.imageDataUrl) return remoteEntry;
+      if (localEntry.imageDataUrl && !remoteEntry.imageDataUrl) return localEntry;
+      return remoteEntry;
+    };
+
+    const mergeMap = (localMap, remoteMap) => {
+      const out = { ...remoteMap };
+      Object.entries(localMap || {}).forEach(([key, localEntry]) => {
+        const remoteEntry = remoteMap[key];
+        if (!remoteEntry) {
+          // Keep a newer local-only write that cloud hasn't echoed yet.
+          if (stampMs(localEntry.updatedAt) >= stampMs(remote.updatedAt)) {
+            out[key] = localEntry;
+          }
+          return;
+        }
+        out[key] = preferEntry(localEntry, remoteEntry);
+      });
+      return out;
+    };
+
+    next.days = mergeMap(local.days, next.days);
+    next.months = mergeMap(local.months, next.months);
+    next.notes = mergeMap(local.notes, next.notes);
+    next.fonts = { ...(local.fonts || {}), ...(next.fonts || {}) };
+    if (stampMs(local.updatedAt) > stampMs(next.updatedAt)) {
+      next.updatedAt = local.updatedAt;
+    }
+    return applyPendingOverrides(next);
+  }
+
   async function fetchStore() {
     if (CLOUD) {
       try {
@@ -297,7 +388,7 @@
             return;
           }
         }
-        store = cloud;
+        store = mergeRemoteStore(cloud);
         lastCloudAt = cloud.updatedAt;
         mirrorLocal(store);
         return;
@@ -311,30 +402,45 @@
     try {
       const raw = localStorage.getItem(LOCAL_KEY);
       if (raw) {
-        store = normalize(JSON.parse(raw));
+        store = applyPendingOverrides(normalize(JSON.parse(raw)));
         return;
       }
     } catch (_) {}
 
     const idb = await latestIdbSnapshot();
     if (idb) {
-      store = normalize(idb);
+      store = applyPendingOverrides(normalize(idb));
       return;
     }
 
     const backup = await loadBackupFile();
-    store = backup || emptyStore();
+    store = applyPendingOverrides(backup || emptyStore());
   }
 
   async function persistEntry(type, key, entry) {
     store.updatedAt = new Date().toISOString();
-    if (type === "day") store.days[key] = entry;
-    else store.months[key] = entry;
+    entry = { ...entry, updatedAt: store.updatedAt };
+    if (type === "day") {
+      store.days[key] = entry;
+      pendingDays.set(key, entry);
+    } else {
+      store.months[key] = entry;
+      pendingMonths.set(key, entry);
+    }
     mirrorLocal(store);
-    if (!CLOUD) return;
-    await cloudPutNode(`${type === "day" ? "days" : "months"}/${key}`, entry);
-    await cloudTouchMeta();
-    mirrorLocal(store);
+    if (!CLOUD) {
+      pendingDays.delete(key);
+      pendingMonths.delete(key);
+      return;
+    }
+    try {
+      await cloudPutNode(`${type === "day" ? "days" : "months"}/${key}`, entry);
+      await cloudTouchMeta();
+      mirrorLocal(store);
+    } finally {
+      if (type === "day") pendingDays.delete(key);
+      else pendingMonths.delete(key);
+    }
   }
 
   async function persistMonthNote(key, note) {
@@ -357,14 +463,28 @@
   }
 
   async function persistRelease(type, key) {
-    if (type === "day") delete store.days[key];
-    else delete store.months[key];
+    if (type === "day") {
+      delete store.days[key];
+      pendingDays.set(key, null);
+    } else {
+      delete store.months[key];
+      pendingMonths.set(key, null);
+    }
     store.updatedAt = new Date().toISOString();
     mirrorLocal(store);
-    if (!CLOUD) return;
-    await cloudDeleteNode(`${type === "day" ? "days" : "months"}/${key}`);
-    await cloudTouchMeta();
-    mirrorLocal(store);
+    if (!CLOUD) {
+      pendingDays.delete(key);
+      pendingMonths.delete(key);
+      return;
+    }
+    try {
+      await cloudDeleteNode(`${type === "day" ? "days" : "months"}/${key}`);
+      await cloudTouchMeta();
+      mirrorLocal(store);
+    } finally {
+      if (type === "day") pendingDays.delete(key);
+      else pendingMonths.delete(key);
+    }
   }
 
   async function persistFullStore() {
@@ -388,20 +508,28 @@
     mirrorLocal(store);
   }
 
-  function queueSave(job, { closeAfter = false, rerender = true } = {}) {
+  function runSave(job, { rerender = true } = {}) {
     setStatus("Saving…");
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
+    savesInFlight += 1;
+    const task = saveChain.then(async () => {
       try {
         await job();
         setStatus(CLOUD ? "Saved." : "Saved on this device.");
-        if (closeAfter) hideModal();
-        if (rerender) renderAll();
       } catch (err) {
         setStatus(err.message || "Save failed; your draft is still on this device.");
+        throw err;
+      } finally {
+        savesInFlight = Math.max(0, savesInFlight - 1);
         if (rerender) renderAll();
       }
-    }, 280);
+    });
+    saveChain = task.catch(() => {});
+    return task;
+  }
+
+  // Back-compat alias used by import.
+  function queueSave(job, opts) {
+    return runSave(job, opts);
   }
 
   function queueMonthNote(key, text) {
@@ -438,6 +566,18 @@
     if (el) el.textContent = msg || "";
   }
 
+  function setEditorError(msg) {
+    const el = $("#cal-editor-error");
+    if (!el) return;
+    if (msg) {
+      el.hidden = false;
+      el.textContent = msg;
+    } else {
+      el.hidden = true;
+      el.textContent = "";
+    }
+  }
+
   function isMine(entry) {
     if (!entry) return false;
     if (entry.contributorId && entry.contributorId === profile.id) return true;
@@ -466,6 +606,9 @@
   }
 
   function hideModal() {
+    clearTimeout(draftAutosaveTimer);
+    draftAutosaveTimer = null;
+    closeCropper();
     const modal = $("#cal-modal");
     if (modal) modal.hidden = true;
     document.body.classList.remove("is-cal-modal-open");
@@ -504,10 +647,23 @@
       ? `Month page · ${monthEntry.name}${monthEntry.ready ? " · ready" : ""}${
           monthMine ? " · you" : ""
         }`
-      : "Reserve month page (image)";
+      : "Reserve month page";
     monthBtn.addEventListener("click", () => openEditor("month", monthKey(monthIndex)));
     head.appendChild(monthBtn);
     section.appendChild(head);
+
+    if (monthTaken && monthEntry.imageDataUrl && (!monthEntry.secret || monthMine)) {
+      const monthImg = document.createElement("img");
+      monthImg.className = "cal-month-thumb";
+      monthImg.src = monthEntry.imageDataUrl;
+      monthImg.alt = `Month page image from ${monthEntry.name || "someone"}`;
+      section.appendChild(monthImg);
+    } else if (monthTaken && monthEntry.secret && !monthMine) {
+      const monthSecret = document.createElement("p");
+      monthSecret.className = "cal-quiet cal-month-secret";
+      monthSecret.textContent = "Month page · Melanie’s eyes only";
+      section.appendChild(monthSecret);
+    }
 
     const mKey = monthKey(monthIndex);
     const notesWrap = document.createElement("div");
@@ -568,37 +724,43 @@
         if (mine) btn.classList.add("is-mine");
         if (entry.ready) btn.classList.add("is-ready");
 
-        const body = document.createElement("span");
-        body.className = "cal-day-body";
         if (entry.secret && !mine) {
-          body.classList.add("is-secret");
+          const body = document.createElement("span");
+          body.className = "cal-day-body is-secret";
           body.textContent = "Melanie’s eyes only";
-        } else if (entry.secret && mine) {
-          body.classList.add("is-secret");
-          body.textContent = entry.message
-            ? entry.message
-            : entry.kind === "image"
-              ? "square image (eyes only)"
-              : "Melanie’s eyes only (yours)";
-          if (entry.message) applyFontClass(body, entry.font || "regtimes");
+          btn.appendChild(body);
+        } else if (entry.kind === "image" && entry.imageDataUrl) {
+          const img = document.createElement("img");
+          img.className = "cal-day-image";
+          img.src = entry.imageDataUrl;
+          img.alt = mine ? "Your uploaded image" : `Image from ${entry.name || "someone"}`;
+          btn.appendChild(img);
         } else if (entry.kind === "image") {
-          body.classList.add("is-image");
-          body.textContent = "square image";
+          const body = document.createElement("span");
+          body.className = "cal-day-body is-image";
+          body.textContent = mine ? "image (re-upload needed)" : "square image";
+          btn.appendChild(body);
         } else {
-          body.textContent = entry.message || (mine ? "(your draft)" : `${entry.name || "Reserved"}`);
-          if (entry.message) applyFontClass(body, entry.font || "regtimes");
-          else body.classList.add("is-secret");
+          const body = document.createElement("span");
+          body.className = "cal-day-body";
+          if (entry.secret && mine) body.classList.add("is-secret");
+          body.textContent =
+            entry.message || (mine ? "(your draft)" : `${entry.name || "Reserved"}`);
+          if (entry.message) {
+            applyFontClass(body, entry.font || "regtimes");
+            applyTextSize(body, entry.textSize || "medium");
+          } else body.classList.add("is-secret");
+          btn.appendChild(body);
         }
-        if (body.textContent) btn.appendChild(body);
         const who = entry.name || "someone";
         if (entry.secret) {
-          btn.title = `${who} · Melanie’s eyes only${entry.ready ? " · ready" : ""}${
-            mine ? " · you · click to edit" : ""
-          }`;
+          btn.title = mine
+            ? `Melanie’s eyes only · you · click to edit`
+            : `Melanie’s eyes only · reserved`;
         } else {
           btn.title =
             entry.kind === "image"
-              ? `${who} · square image${entry.ready ? " · ready" : ""}${
+              ? `${who} · image${entry.ready ? " · ready" : ""}${
                   mine ? " · you · click to edit" : ""
                 }`
               : `${who}${entry.message ? ` · ${entry.message}` : " · message"}${
@@ -617,6 +779,35 @@
 
   function selectedFont() {
     return $("#cal-font")?.value || "regtimes";
+  }
+
+  function normalizeTextSize(id) {
+    return TEXT_SIZES[id] ? id : "medium";
+  }
+
+  function selectedTextSize() {
+    return normalizeTextSize($("#cal-text-size")?.value || "medium");
+  }
+
+  function limitForSize(sizeId) {
+    return TEXT_SIZES[normalizeTextSize(sizeId)].limit;
+  }
+
+  function applyTextSize(el, sizeId) {
+    if (!el) return;
+    el.classList.remove("size-small", "size-medium", "size-large");
+    el.classList.add(`size-${normalizeTextSize(sizeId)}`);
+  }
+
+  function syncMessageLimitUI() {
+    const sizeId = selectedTextSize();
+    const limit = limitForSize(sizeId);
+    const message = $("#cal-message");
+    const limitEl = $("#cal-limit");
+    if (message) message.maxLength = limit;
+    if (limitEl) limitEl.textContent = String(limit);
+    updateCount();
+    updateLivePreview();
   }
 
   function customFont(id) {
@@ -750,6 +941,260 @@
     });
   }
 
+  function loadImageElement(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Could not read that image."));
+      img.src = src;
+    });
+  }
+
+  function setDraftImage(dataUrl) {
+    draftImageDataUrl = dataUrl || "";
+    const wrap = $("#cal-image-preview");
+    const img = $("#cal-image-preview-img");
+    const recrop = $("#cal-image-recrop");
+    if (!wrap || !img) return;
+    if (draftImageDataUrl) {
+      img.src = draftImageDataUrl;
+      wrap.hidden = false;
+      if (recrop) recrop.hidden = !draftImageSourceUrl;
+    } else {
+      img.removeAttribute("src");
+      wrap.hidden = true;
+      if (recrop) recrop.hidden = true;
+    }
+  }
+
+  function closeCropper() {
+    const crop = $("#cal-crop");
+    if (crop) crop.hidden = true;
+    cropState = null;
+    document.body.classList.remove("is-cal-crop-open");
+  }
+
+  function layoutCropImage() {
+    if (!cropState) return;
+    const stage = $("#cal-crop-stage");
+    const canvas = $("#cal-crop-canvas");
+    const img = $("#cal-crop-img");
+    if (!stage || !canvas || !img || !cropState.naturalW) return;
+
+    const pad = 16;
+    const maxW = Math.max(200, stage.clientWidth - pad);
+    const maxH = Math.max(200, stage.clientHeight - pad);
+    const baseScale = Math.min(maxW / cropState.naturalW, maxH / cropState.naturalH);
+    const scale = baseScale * cropState.zoom;
+    const dispW = cropState.naturalW * scale;
+    const dispH = cropState.naturalH * scale;
+    canvas.style.width = `${dispW}px`;
+    canvas.style.height = `${dispH}px`;
+    img.style.width = "100%";
+    img.style.height = "100%";
+    cropState.dispW = dispW;
+    cropState.dispH = dispH;
+    cropState.scale = scale;
+    clampCropFrame();
+    drawCropFrame();
+  }
+
+  function clampCropFrame() {
+    if (!cropState) return;
+    const minSide = 40;
+    let { x, y, side, dispW, dispH } = cropState;
+    side = Math.max(minSide, Math.min(side, dispW, dispH));
+    x = Math.min(Math.max(0, x), dispW - side);
+    y = Math.min(Math.max(0, y), dispH - side);
+    cropState.x = x;
+    cropState.y = y;
+    cropState.side = side;
+  }
+
+  function drawCropFrame() {
+    const frame = $("#cal-crop-frame");
+    if (!frame || !cropState) return;
+    frame.style.left = `${cropState.x}px`;
+    frame.style.top = `${cropState.y}px`;
+    frame.style.width = `${cropState.side}px`;
+    frame.style.height = `${cropState.side}px`;
+  }
+
+  function initCropFrameCentered() {
+    if (!cropState) return;
+    const side = Math.min(cropState.dispW, cropState.dispH) * 0.85;
+    cropState.side = side;
+    cropState.x = (cropState.dispW - side) / 2;
+    cropState.y = (cropState.dispH - side) / 2;
+    clampCropFrame();
+    drawCropFrame();
+  }
+
+  async function openCropper(sourceUrl) {
+    if (!sourceUrl) return;
+    const crop = $("#cal-crop");
+    const img = $("#cal-crop-img");
+    if (!crop || !img) return;
+    const loaded = await loadImageElement(sourceUrl);
+    if (loaded.naturalWidth < 8 || loaded.naturalHeight < 8) {
+      throw new Error("Image is too small.");
+    }
+    draftImageSourceUrl = sourceUrl;
+    cropState = {
+      naturalW: loaded.naturalWidth,
+      naturalH: loaded.naturalHeight,
+      zoom: 1,
+      x: 0,
+      y: 0,
+      side: 100,
+      dispW: 0,
+      dispH: 0,
+      scale: 1,
+    };
+    img.src = sourceUrl;
+    crop.hidden = false;
+    document.body.classList.add("is-cal-crop-open");
+    // Wait a frame so stage has size.
+    requestAnimationFrame(() => {
+      layoutCropImage();
+      initCropFrameCentered();
+    });
+  }
+
+  function exportCrop() {
+    if (!cropState || !draftImageSourceUrl) {
+      throw new Error("Nothing to crop.");
+    }
+    const scale = cropState.scale || 1;
+    const sx = cropState.x / scale;
+    const sy = cropState.y / scale;
+    const sSide = cropState.side / scale;
+    if (sSide < 8) throw new Error("Crop area is too small.");
+    const out = Math.min(IMAGE_MAX_EDGE, Math.round(sSide));
+    const canvas = document.createElement("canvas");
+    canvas.width = out;
+    canvas.height = out;
+    const ctx = canvas.getContext("2d");
+    const source = $("#cal-crop-img");
+    ctx.drawImage(source, sx, sy, sSide, sSide, 0, 0, out, out);
+    return canvas.toDataURL("image/jpeg", IMAGE_JPEG_QUALITY);
+  }
+
+  function wireCropper() {
+    const frame = $("#cal-crop-frame");
+    const stage = $("#cal-crop-stage");
+    const canvas = $("#cal-crop-canvas");
+    if (!frame || !stage || !canvas) return;
+
+    let mode = null;
+    let startX = 0;
+    let startY = 0;
+    let origX = 0;
+    let origY = 0;
+    let origSide = 0;
+
+    const onMove = (clientX, clientY) => {
+      if (!mode || !cropState) return;
+      const dx = clientX - startX;
+      const dy = clientY - startY;
+      if (mode === "move") {
+        cropState.x = origX + dx;
+        cropState.y = origY + dy;
+      } else if (mode === "se") {
+        const delta = Math.max(dx, dy);
+        cropState.side = origSide + delta;
+      }
+      clampCropFrame();
+      drawCropFrame();
+    };
+
+    const endDrag = () => {
+      mode = null;
+    };
+
+    frame.addEventListener("pointerdown", (e) => {
+      if (!cropState) return;
+      if (e.target && e.target.dataset && e.target.dataset.handle === "se") {
+        mode = "se";
+      } else {
+        mode = "move";
+      }
+      frame.setPointerCapture?.(e.pointerId);
+      startX = e.clientX;
+      startY = e.clientY;
+      origX = cropState.x;
+      origY = cropState.y;
+      origSide = cropState.side;
+      e.preventDefault();
+    });
+
+    frame.addEventListener("pointermove", (e) => {
+      if (!mode) return;
+      onMove(e.clientX, e.clientY);
+    });
+    frame.addEventListener("pointerup", endDrag);
+    frame.addEventListener("pointercancel", endDrag);
+
+    stage.addEventListener(
+      "wheel",
+      (e) => {
+        if (!cropState) return;
+        e.preventDefault();
+        const prevZoom = cropState.zoom;
+        const nextZoom = Math.min(4, Math.max(1, cropState.zoom * (e.deltaY < 0 ? 1.08 : 0.92)));
+        if (nextZoom === prevZoom) return;
+        const ratio = nextZoom / prevZoom;
+        cropState.zoom = nextZoom;
+        // Keep crop center stable while zooming.
+        const cx = cropState.x + cropState.side / 2;
+        const cy = cropState.y + cropState.side / 2;
+        layoutCropImage();
+        cropState.side *= ratio;
+        cropState.x = cx * ratio - cropState.side / 2;
+        cropState.y = cy * ratio - cropState.side / 2;
+        clampCropFrame();
+        drawCropFrame();
+      },
+      { passive: false }
+    );
+
+    window.addEventListener("resize", () => {
+      if ($("#cal-crop")?.hidden || !cropState) return;
+      layoutCropImage();
+    });
+
+    $("#cal-crop-apply")?.addEventListener("click", () => {
+      try {
+        const dataUrl = exportCrop();
+        setDraftImage(dataUrl);
+        closeCropper();
+        setStatus("Image ready; auto-saving soon.");
+        scheduleDraftAutosave();
+      } catch (err) {
+        setEditorError(err.message || "Could not crop that image.");
+      }
+    });
+
+    const cancel = () => closeCropper();
+    $("#cal-crop-cancel")?.addEventListener("click", cancel);
+    $("#cal-crop-scrim")?.addEventListener("click", cancel);
+  }
+
+  function syncKindPanels() {
+    const kind =
+      selected?.type === "month"
+        ? "image"
+        : $('input[name="cal-kind"]:checked')?.value || "message";
+    const messageWrap = $("#cal-message-wrap");
+    const imageWrap = $("#cal-image-wrap");
+    if (messageWrap) messageWrap.hidden = kind !== "message";
+    if (imageWrap) imageWrap.hidden = kind !== "image";
+    if (kind !== "message") {
+      const preview = $("#cal-preview");
+      if (preview) preview.hidden = true;
+    }
+  }
+
   async function uploadCustomFont(file) {
     if (!requireName()) return;
     if (!file) return;
@@ -800,7 +1245,9 @@
   }
 
   function dayNumberLabel(key) {
-    return String(Number(key.split("-")[2]));
+    const parts = String(key || "").split("-");
+    if (parts.length < 3) return "";
+    return String(Number(parts[2]));
   }
 
   function isSecretChecked() {
@@ -827,19 +1274,25 @@
       previewMsg.classList.add("is-secret");
       previewMsg.style.fontFamily = "";
       previewMsg.style.fontStyle = "";
+      applyTextSize(previewMsg, "medium");
     } else {
       previewMsg.classList.remove("is-secret");
       applyFontClass(previewMsg, selectedFont());
+      applyTextSize(previewMsg, selectedTextSize());
     }
   }
 
   function showLockedPreview(key, entry) {
     const wrap = $("#cal-locked-preview");
     if (!wrap) return;
+    const cell = $("#cal-locked-preview-cell");
+    let img = cell?.querySelector(".cal-locked-image");
+    if (img) img.remove();
     if (entry.secret) {
       wrap.hidden = false;
       $("#cal-locked-preview-date").textContent = dayNumberLabel(key);
       const msg = $("#cal-locked-preview-msg");
+      msg.hidden = false;
       msg.textContent = "Melanie’s eyes only";
       msg.classList.remove(
         "font-regtimes",
@@ -852,6 +1305,17 @@
       msg.style.fontStyle = "";
       return;
     }
+    if (entry.kind === "image" && entry.imageDataUrl) {
+      wrap.hidden = false;
+      $("#cal-locked-preview-date").textContent = dayNumberLabel(key);
+      $("#cal-locked-preview-msg").hidden = true;
+      img = document.createElement("img");
+      img.className = "cal-locked-image";
+      img.src = entry.imageDataUrl;
+      img.alt = "Reserved image";
+      cell?.appendChild(img);
+      return;
+    }
     if (entry.kind !== "message" || !entry.message) {
       wrap.hidden = true;
       return;
@@ -859,9 +1323,11 @@
     wrap.hidden = false;
     $("#cal-locked-preview-date").textContent = dayNumberLabel(key);
     const msg = $("#cal-locked-preview-msg");
+    msg.hidden = false;
     msg.textContent = entry.message;
     msg.classList.remove("is-secret");
     applyFontClass(msg, entry.font || "regtimes");
+    applyTextSize(msg, entry.textSize || "medium");
   }
 
   function openEditor(type, key) {
@@ -881,14 +1347,20 @@
           ? entry.secret
             ? "Melanie’s eyes only"
             : entry.kind === "image"
-              ? "square image promised"
-              : "message"
-          : "month image promised";
-      $("#cal-editor-locked-text").textContent = `${entry.name} · ${detail} · ${
-        entry.ready ? "ready" : "in progress"
-      }. If this is yours, type the same name above to edit.`;
+              ? "Square image reserved"
+              : "Already reserved"
+          : entry.secret
+            ? "Melanie’s eyes only"
+            : "Month image reserved";
+      $("#cal-editor-locked-text").textContent = entry.secret
+        ? `${detail}. If this is yours, enter the name you used when you reserved it above, and you can edit it.`
+        : `${detail}${entry.ready ? " · ready" : " · in progress"}. If this is yours, enter the name you used when you reserved it above, and you can edit it.`;
       if (type === "day") showLockedPreview(key, entry);
-      else $("#cal-locked-preview").hidden = true;
+      else if (entry.imageDataUrl && !entry.secret) {
+        showLockedPreview(key, { ...entry, kind: "image" });
+      } else {
+        $("#cal-locked-preview").hidden = true;
+      }
       $("#cal-release").hidden = !admin;
       $("#cal-release").textContent = admin ? "Force release" : "Release this slot";
       $("#cal-save").hidden = true;
@@ -898,16 +1370,21 @@
 
     $("#cal-editor-body").hidden = false;
     $("#cal-editor-locked").hidden = true;
+    setEditorError("");
     $("#cal-preview").hidden = true;
     if ($("#cal-preview-toggle")) $("#cal-preview-toggle").textContent = "Preview";
 
     const kindWrap = $("#cal-kind-wrap");
-    const messageWrap = $("#cal-message-wrap");
+    const imageInput = $("#cal-image-upload");
+    if (imageInput) imageInput.value = "";
+    draftImageSourceUrl = entry?.imageDataUrl || "";
+    setDraftImage(entry?.imageDataUrl || "");
+
     if (type === "month") {
       kindWrap.hidden = true;
-      messageWrap.hidden = true;
       $("#cal-editor-hint").textContent =
-        "Month pages are for a square (or calendar-proportion) image. Promise the file to Char by the due date.";
+        "Upload a square (or calendar-proportion) image for this month page.";
+      syncKindPanels();
     } else {
       kindWrap.hidden = false;
       const kind = entry?.kind || "message";
@@ -915,12 +1392,14 @@
         input.checked = input.value === kind;
       });
       rebuildFontPicker(entry?.font || "regtimes");
-      messageWrap.hidden = kind !== "message";
+      if ($("#cal-text-size")) {
+        $("#cal-text-size").value = normalizeTextSize(entry?.textSize || "medium");
+      }
       $("#cal-message").value = entry?.message || "";
-      $("#cal-message").maxLength = LIMIT;
-      updateCount();
+      syncMessageLimitUI();
       $("#cal-editor-hint").textContent =
-        "A short anniversary note, or a plan for that day, whatever fits the printed square. Pick a font and preview before you mark ready.";
+        "A short anniversary note, or a plan for that day, whatever fits the printed square. Or upload a square image.";
+      syncKindPanels();
     }
 
     if ($("#cal-secret")) $("#cal-secret").checked = Boolean(entry?.secret);
@@ -948,10 +1427,11 @@
   }
 
   function updateCount() {
+    const limit = limitForSize(selectedTextSize());
     const len = ($("#cal-message").value || "").length;
     const el = $("#cal-count");
-    el.textContent = `${len} / ${LIMIT}`;
-    el.classList.toggle("is-over", len > LIMIT);
+    el.textContent = `${len} / ${limit}`;
+    el.classList.toggle("is-over", len > limit);
   }
 
   function requireName() {
@@ -964,86 +1444,222 @@
     return true;
   }
 
-  function saveSelection() {
+  function syncNameFromInput() {
     const nameInput = $("#cal-name");
     if (nameInput) {
       profile.name = nameInput.value;
       saveProfile();
     }
-    if (!selected || !requireName()) return;
+  }
+
+  function buildEntryFromEditor({ quiet = false } = {}) {
+    if (!selected) return { skip: true };
+    syncNameFromInput();
+    const name = (profile.name || "").trim();
+    if (!name) {
+      if (!quiet) {
+        setStatus("Add your name in the reservation form (visible to the group, not printed).");
+        $("#cal-name")?.focus();
+      }
+      return { skip: true };
+    }
+
     const { type, key } = selected;
     const existing = type === "day" ? store.days[key] : store.months[key];
     if (existing && !isMine(existing) && !admin) {
-      setStatus("That slot was just taken.");
-      hideModal();
-      renderAll();
-      return;
+      return { error: "That slot was just taken." };
     }
 
-    let entry;
+    const ownerId = existing?.contributorId || profile.id;
     if (type === "month") {
-      entry = {
-        contributorId: profile.id,
-        name: profile.name.trim(),
-        ready: $("#cal-ready").checked,
-        updatedAt: new Date().toISOString(),
-      };
-    } else {
-      const kind = $('input[name="cal-kind"]:checked')?.value || "message";
-      const message = ($("#cal-message").value || "").trim();
-      if (kind === "message") {
-        if (!message) {
-          setStatus("Write a message, or switch to an image promise.");
-          return;
-        }
-        if (message.length > LIMIT) {
-          setStatus(`Message must be ${LIMIT} characters or fewer.`);
-          return;
-        }
+      if (!draftImageDataUrl) {
+        return quiet
+          ? { skip: true }
+          : { error: "Upload a square image for this month page." };
       }
-      entry = {
-        contributorId: profile.id,
-        name: profile.name.trim(),
+      return {
+        type,
+        key,
+        entry: {
+          contributorId: ownerId,
+          name,
+          kind: "image",
+          imageDataUrl: draftImageDataUrl,
+          secret: isSecretChecked(),
+          ready: $("#cal-ready").checked,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    const kind = $('input[name="cal-kind"]:checked')?.value || "message";
+    const message = ($("#cal-message").value || "").trim();
+    const textSize = selectedTextSize();
+    const limit = limitForSize(textSize);
+    if (kind === "message") {
+      if (!message) {
+        if (quiet) return { skip: true };
+        return {
+          error: existing
+            ? "Message can’t be blank. Write something, or use “Release this slot” to remove it."
+            : "Write a message, or switch to a square image.",
+          focusMessage: true,
+        };
+      }
+      if (message.length > limit) {
+        return quiet
+          ? { skip: true }
+          : {
+              error: `At this text size, messages can be ${limit} characters or fewer. Shorten it, or pick a smaller size.`,
+            };
+      }
+    } else if (!draftImageDataUrl) {
+      return quiet
+        ? { skip: true }
+        : { error: "Upload a square image, or switch back to a message." };
+    }
+
+    return {
+      type,
+      key,
+      entry: {
+        contributorId: ownerId,
+        name,
         kind,
         message: kind === "message" ? message : "",
         font: kind === "message" ? selectedFont() : "",
+        textSize: kind === "message" ? textSize : "",
+        imageDataUrl: kind === "image" ? draftImageDataUrl : "",
         secret: isSecretChecked(),
         ready: $("#cal-ready").checked,
         updatedAt: new Date().toISOString(),
-      };
-    }
+      },
+    };
+  }
 
-    // Show it on the grid immediately, then sync.
-    if (type === "day") store.days[key] = entry;
-    else store.months[key] = entry;
+  function applyEntryLocally(type, key, entry) {
+    if (type === "day") {
+      store.days[key] = entry;
+      pendingDays.set(key, entry);
+    } else {
+      store.months[key] = entry;
+      pendingMonths.set(key, entry);
+    }
     store.updatedAt = entry.updatedAt;
     mirrorLocal(store);
+  }
+
+  function persistEntryJob(type, key, entry) {
+    return runSave(
+      async () => {
+        if (CLOUD) {
+          const remote = await fetchJson(
+            `${ROOT}/${type === "day" ? "days" : "months"}/${key}.json`
+          );
+          if (remote && !isMine(remote) && !admin) {
+            throw new Error("Someone else just reserved this; refreshing.");
+          }
+        }
+        await persistEntry(type, key, entry);
+      },
+      { rerender: false }
+    );
+  }
+
+  function scheduleDraftAutosave() {
+    clearTimeout(draftAutosaveTimer);
+    draftAutosaveTimer = setTimeout(() => {
+      void autosaveDraft();
+    }, DRAFT_AUTOSAVE_MS);
+  }
+
+  async function autosaveDraft() {
+    if (!selected || $("#cal-modal")?.hidden) return;
+    const built = buildEntryFromEditor({ quiet: true });
+    if (built.skip || built.error || !built.entry) return;
+
+    const { type, key, entry } = built;
+    const previous = type === "day" ? store.days[key] : store.months[key];
+    // Skip no-op writes (same content).
+    if (
+      previous &&
+      previous.message === entry.message &&
+      previous.kind === entry.kind &&
+      previous.font === entry.font &&
+      (previous.textSize || "medium") === (entry.textSize || "medium") &&
+      previous.secret === entry.secret &&
+      previous.ready === entry.ready &&
+      (previous.imageDataUrl || "") === (entry.imageDataUrl || "") &&
+      previous.name === entry.name
+    ) {
+      return;
+    }
+
+    applyEntryLocally(type, key, entry);
+    $("#cal-save").textContent = "Update";
+    $("#cal-release").hidden = false;
+    setStatus("Auto-saving draft…");
+    try {
+      await persistEntryJob(type, key, entry);
+      if (!$("#cal-modal")?.hidden) setStatus("Draft saved.");
+      renderProgress();
+    } catch (_) {
+      // Status already set by runSave.
+    }
+  }
+
+  function saveSelection() {
+    clearTimeout(draftAutosaveTimer);
+    draftAutosaveTimer = null;
+    setEditorError("");
+    const built = buildEntryFromEditor({ quiet: false });
+    if (built.skip) return;
+    if (built.error) {
+      setEditorError(built.error);
+      if (built.focusMessage) $("#cal-message")?.focus();
+      if (built.error === "That slot was just taken.") {
+        hideModal();
+        renderAll();
+      }
+      return;
+    }
+
+    const { type, key, entry } = built;
+    applyEntryLocally(type, key, entry);
     hideModal();
     renderAll();
-
-    queueSave(async () => {
-      if (CLOUD) {
-        const remote = await fetchJson(
-          `${ROOT}/${type === "day" ? "days" : "months"}/${key}.json`
-        );
-        if (remote && !isMine(remote) && !admin) {
-          throw new Error("Someone else just reserved this; refreshing.");
-        }
-      }
-      await persistEntry(type, key, entry);
-    });
+    persistEntryJob(type, key, entry).then(() => renderAll());
   }
 
   function releaseSelection() {
+    clearTimeout(draftAutosaveTimer);
+    draftAutosaveTimer = null;
+    syncNameFromInput();
     if (!selected) return;
     const { type, key } = selected;
     const existing = type === "day" ? store.days[key] : store.months[key];
     if (!existing) return;
-    if (!isMine(existing) && !admin) return;
-    if (isMine(existing) && !requireName()) return;
-    queueSave(async () => {
+    if (!isMine(existing) && !admin) {
+      setStatus("Only the person who reserved this can release it.");
+      return;
+    }
+    if (!admin && !requireName()) return;
+
+    // Clear the cell immediately, then sync the delete.
+    if (type === "day") {
+      delete store.days[key];
+      pendingDays.set(key, null);
+    } else {
+      delete store.months[key];
+      pendingMonths.set(key, null);
+    }
+    store.updatedAt = new Date().toISOString();
+    mirrorLocal(store);
+    hideModal();
+    renderAll();
+
+    runSave(async () => {
       await persistRelease(type, key);
-      hideModal();
     });
   }
 
@@ -1082,36 +1698,25 @@
       }
     }
     renderProgress();
-    if (selected) openEditor(selected.type, selected.key);
+    const modalOpen = Boolean($("#cal-modal") && !$("#cal-modal").hidden);
+    // Don't rebuild the open form mid-edit (autosave / background refresh).
+    if (selected && !modalOpen) openEditor(selected.type, selected.key);
   }
 
   async function refresh() {
-    if (syncing) return;
+    if (syncing || savesInFlight > 0) return;
     syncing = true;
     try {
       await fetchStore();
       ensureFontFaces();
       renderAll();
-      if (CLOUD) setStatus("");
+      if (CLOUD && !savesInFlight) setStatus("");
     } catch (err) {
       setStatus(err.message || "Sync failed");
       renderAll();
     } finally {
       syncing = false;
     }
-  }
-
-  function exportJson() {
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-    const blob = new Blob([JSON.stringify(store, null, 2)], {
-      type: "application/json",
-    });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `melanie-calendar-${YEAR}-backup-${stamp}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    setStatus("Backup downloaded; keep it somewhere safe (and in git).");
   }
 
   function importJsonFile(file) {
@@ -1140,7 +1745,7 @@
   function wire() {
     $("#cal-due").textContent = formatDue();
     $("#cal-year-label").textContent = String(YEAR);
-    $("#cal-limit").textContent = String(LIMIT);
+    syncMessageLimitUI();
 
     const nameInput = $("#cal-name");
     nameInput.value = profile.name || "";
@@ -1158,15 +1763,21 @@
 
     $$('input[name="cal-kind"]').forEach((input) => {
       input.addEventListener("change", () => {
-        const isMessage = $('input[name="cal-kind"]:checked')?.value === "message";
-        $("#cal-message-wrap").hidden = !isMessage;
-        if (!isMessage) $("#cal-preview").hidden = true;
+        syncKindPanels();
+        setEditorError("");
+        scheduleDraftAutosave();
       });
     });
 
     $("#cal-font").addEventListener("change", () => {
       syncFontSelectLook();
       updateLivePreview();
+      scheduleDraftAutosave();
+    });
+
+    $("#cal-text-size")?.addEventListener("change", () => {
+      syncMessageLimitUI();
+      scheduleDraftAutosave();
     });
 
     $("#cal-font-upload").addEventListener("change", (e) => {
@@ -1175,12 +1786,53 @@
       e.target.value = "";
     });
 
+    $("#cal-image-upload").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      if (!file.type.startsWith("image/")) {
+        setEditorError("Choose a JPG, PNG, or WebP image.");
+        return;
+      }
+      setEditorError("");
+      setStatus("Opening crop tool…");
+      try {
+        const rawUrl = await readFileAsDataUrl(file);
+        await openCropper(rawUrl);
+        setStatus("Adjust the crop, then click Use this crop.");
+      } catch (err) {
+        setEditorError(err.message || "Could not use that image.");
+        setStatus("");
+      }
+    });
+
+    $("#cal-image-recrop")?.addEventListener("click", async () => {
+      const source = draftImageSourceUrl || draftImageDataUrl;
+      if (!source) return;
+      setEditorError("");
+      try {
+        await openCropper(source);
+        setStatus("Adjust the crop, then click Use this crop.");
+      } catch (err) {
+        setEditorError(err.message || "Could not reopen crop tool.");
+      }
+    });
+
     $("#cal-message").addEventListener("input", () => {
       updateCount();
       updateLivePreview();
+      scheduleDraftAutosave();
     });
 
-    $("#cal-secret")?.addEventListener("change", updateLivePreview);
+    $("#cal-name").addEventListener("input", () => {
+      scheduleDraftAutosave();
+    });
+
+    $("#cal-secret")?.addEventListener("change", () => {
+      updateLivePreview();
+      scheduleDraftAutosave();
+    });
+    $("#cal-ready")?.addEventListener("change", scheduleDraftAutosave);
 
     $("#cal-preview-toggle").addEventListener("click", () => {
       const preview = $("#cal-preview");
@@ -1194,10 +1846,15 @@
     $("#cal-close").addEventListener("click", hideModal);
     $("#cal-modal-scrim").addEventListener("click", hideModal);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("#cal-modal")?.hidden) hideModal();
+      if (e.key !== "Escape") return;
+      if (!$("#cal-crop")?.hidden) {
+        closeCropper();
+        return;
+      }
+      if (!$("#cal-modal")?.hidden) hideModal();
     });
     $("#cal-refresh").addEventListener("click", () => refresh());
-    $("#cal-backup").addEventListener("click", exportJson);
+    wireCropper();
   }
 
   wire();
