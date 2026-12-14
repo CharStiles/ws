@@ -90,15 +90,9 @@
   function loadProfile() {
     try {
       const raw = localStorage.getItem(PROFILE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-          if (!(parsed.name || "").trim()) parsed.name = "dolly";
-          return parsed;
-        }
-      }
+      if (raw) return JSON.parse(raw);
     } catch (_) {}
-    return { id: crypto.randomUUID(), name: "dolly" };
+    return { id: crypto.randomUUID(), name: "" };
   }
 
   function saveProfile() {
